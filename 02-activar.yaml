@@ -1,0 +1,447 @@
+
+version: "3.8"
+
+services:
+
+  # ==========================================
+  # POSTMILL AI - APLICACION PRINCIPAL
+  # ==========================================
+
+  postmill:
+    image: ghcr.io/postmill-ai/postmill-app:latest
+
+    entrypoint:
+      - bash
+      - -c
+      - |
+        node <<'PATCH' || echo '[SaludOK] Revisar parche, se inicia Postmill'
+        const fs = require('node:fs')
+        const read = p => fs.readFileSync(p, 'utf8')
+        const save = (p, text) => {
+          if (read(p) === text) return
+          fs.writeFileSync(p+'.saludok.tmp', text, {flag:'w'})
+          fs.renameSync(p+'.saludok.tmp', p)
+        }
+        if (read('/app/version.txt').trim() !== 'v2.0.0') {
+          console.log('[SaludOK] Otra version, parche omitido')
+          process.exit(0)
+        }
+        const manifest = '/app/apps/frontend/.next/routes-manifest.json'
+        const dto = '/app/apps/backend/dist/libraries/providers/kernel/src/domains/social-dtos/media.dto.js'
+        const m = JSON.parse(read(manifest))
+        const h = m.headers.find(r => r.source === '/:path*').headers.find(x => x.key === 'Content-Security-Policy')
+        const parts = h.value.split(';')
+        const i = parts.findIndex(s => s.trim().startsWith("connect-src 'self'"))
+        if (i < 0) throw Error('CSP inesperada')
+        if (!parts[i].split(/\s+/).includes('blob:')) parts[i] += ' blob:'
+        h.value = parts.join(';')
+        let code = read(dto)
+        const marker = '], MediaDto.prototype, "height", void 0);'
+        if (!code.includes(marker) || !code.includes('const class_validator_1 = require("class-validator")')) throw Error('DTO inesperado')
+        if (!code.includes('thumbnailTimestamp')) {
+          code = code.replace(marker, marker + `
+        tslib_1.__decorate([
+          class_validator_1.IsOptional(),
+          class_validator_1.IsInt(),
+          class_validator_1.Min(0),
+          tslib_1.__metadata("design:type", Number)
+        ], MediaDto.prototype, "thumbnailTimestamp", void 0);`)
+        }
+        new (require('node:vm').Script)(code)
+        save(dto, code)
+        save(manifest, JSON.stringify(m))
+        console.log('[SaludOK] v2.0.0 CSP y MediaDto preparados')
+        const dir = '/app/apps/frontend/.next/static/chunks'
+        const tag = 'saludok-alt-v2'
+        const targets = []
+        let total = 0
+        for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.js'))) {
+          const file = dir+'/'+name
+          const src = read(file)
+          if (!src.includes('failed_to_generate_alt_text') || !src.includes('/ai/media')) continue
+          const existing = src.split(tag).length-1
+          let count = 0
+          const next = src.replace(/(operation:["']alt-text["'],imageUrl:)([a-zA-Z_]\w*)\.path(?=[,}])/g, (_,prefix,id) => {
+            count++
+            return prefix + String.raw`(function(item){
+              const path=item.path
+              if(!/\.(mp4|mov|webm|m4v|avi|mkv|mpeg|mpg|3gp)(?:[?#]|(?![\s\S]))/i.test(path)) return path
+              const cover=item.thumbnail
+              if(typeof cover!=="string" || !cover.trim() || cover===path || /^(blob:|data:)/i.test(cover))
+                throw new Error("Guardá la miniatura y volvé a abrir el video antes de generar el texto alternativo.")
+              return cover
+            })(` + id + `)/*saludok-alt-v2*/`
+          })
+          if (!count && !existing) continue
+          total += count + existing
+          new (require('node:vm').Script)(next)
+          targets.push([file,next])
+        }
+        if (!targets.length) throw Error('Cantidad inesperada de archivos para alt-text: '+targets.length)
+        for (const pair of targets) save(...pair)
+        console.log('[SaludOK] alt-text por miniatura preparado',total, 'usos en', targets.length, 'archivos')
+        const prompts = '/app/apps/backend/dist/libraries/nestjs-libraries/src/ai/prompt-constants.const.js'
+        const original = read(prompts)
+        const changes = [
+          ['You are an accessibility assistant. Generate alt-text that describes the image content for screen readers.', 'Escribí texto alternativo en español de Argentina para lectores de pantalla. Describí solo lo visible, sin inventar datos.'],
+          ['Generate a concise alt-text for this image (max 125 characters). Return only the alt-text.', 'Describí la imagen en español de Argentina en un máximo de 125 caracteres. Devolvé solo el texto alternativo, sin comillas ni etiquetas.'],
+          ['Generate a concise alt-text for this image (max 125 characters). Image reference:', 'Escribí en español de Argentina un texto alternativo de hasta 125 caracteres. Referencia de la imagen:']
+        ]
+        let updated = original
+        for (const [before,after] of changes) {
+          if (updated.includes(after)) continue
+          if (updated.split(before).length !== 2) throw Error('Instrucciones de idioma inesperadas, se omite el cambio')
+          updated = updated.replace(before,after)
+        }
+        new (require('node:vm').Script)(updated)
+        save(prompts,updated)
+        console.log('[SaludOK] Texto alternativo es-AR preparado')
+        PATCH
+        exec bash /app/docker/entrypoint.sh
+
+    environment:
+      INNGEST_EVENT_KEY: "${INNGEST_EVENT_KEY:?Falta INNGEST_EVENT_KEY}"
+      INNGEST_SIGNING_KEY: "${INNGEST_SIGNING_KEY:?Falta INNGEST_SIGNING_KEY}"
+      USE_INNGEST: "true"
+      INNGEST_BASE_URL: "http://postmill-inngest:8288"
+      INNGEST_SERVE_ORIGIN: "http://postmill:5000"
+      INNGEST_SERVE_PATH: "/api/inngest"
+
+      # ======================================
+      # CONFIGURACION GENERAL
+      # ======================================
+
+      MAIN_URL: "https://postmill.saludok.com.ar"
+      FRONTEND_URL: "https://postmill.saludok.com.ar"
+      NEXT_PUBLIC_BACKEND_URL: "https://postmill.saludok.com.ar/api"
+      BACKEND_INTERNAL_URL: "http://localhost:3000"
+
+      JWT_SECRET: "${JWT_SECRET}"
+
+      DATABASE_URL: "postgresql://postmill:${POSTGRES_PASSWORD}@postmill-db:5432/postmill"
+
+      REDIS_URL: "redis://postmill-redis:6379"
+
+      IS_GENERAL: "true"
+      DISABLE_REGISTRATION: "false"
+
+      # ======================================
+      # ARCHIVOS Y ALMACENAMIENTO
+      # ======================================
+
+      UPLOAD_DIRECTORY: "/uploads"
+      MEDIA_UPLOAD_MAX_BYTES: "1073741824"
+
+      # ======================================
+      # LIMITES DE API
+      # ======================================
+
+      API_LIMIT: "600"
+
+      UNSPLASH_ACCESS_KEY: "${UNSPLASH_ACCESS_KEY}"
+      PIXABAY_API_KEY: "${PIXABAY_API_KEY}"
+      GIPHY_API_KEY: "${GIPHY_API_KEY}"
+      PEXELS_API_KEY: "${PEXELS_API_KEY}"
+      JAMENDO_CLIENT_ID: "${JAMENDO_CLIENT_ID}"
+
+      # ======================================
+      # LOGIN CON GITHUB
+      # ======================================
+
+      # GITHUB_CLIENT_ID: ""
+      # GITHUB_CLIENT_SECRET: ""
+
+      # ======================================
+      # LOGIN OAUTH / AUTHENTIK
+      # ======================================
+
+      # NEXT_PUBLIC_POSTMILL_OAUTH_DISPLAY_NAME: "Authentik"
+      # NEXT_PUBLIC_POSTMILL_OAUTH_LOGO_URL: "https://raw.githubusercontent.com/walkxcode/dashboard-icons/master/png/authentik.png"
+
+      # POSTMILL_GENERIC_OAUTH: "false"
+
+      # POSTMILL_OAUTH_AUTH_URL: "https://auth.example.com/application/o/authorize"
+      # POSTMILL_OAUTH_TOKEN_URL: "https://auth.example.com/application/o/token"
+      # POSTMILL_OAUTH_USERINFO_URL: "https://auth.example.com/application/o/userinfo"
+
+      # POSTMILL_OAUTH_CLIENT_ID: ""
+      # POSTMILL_OAUTH_CLIENT_SECRET: ""
+      # POSTMILL_OAUTH_SCOPE: "openid profile email"
+
+      # ======================================
+      # EMAIL - SMTP
+      # ======================================
+
+      EMAIL_PROVIDER: "smtp"
+      EMAIL_FROM_ADDRESS: "soporte@saludok.com.ar"
+      EMAIL_FROM_NAME: "Soporte Saludok"
+      EMAIL_SMTP_HOST: "smtp.zoho.com"
+      EMAIL_SMTP_PORT: "587"
+      EMAIL_SMTP_SECURE: "false"
+      EMAIL_SMTP_USER: "soporte@saludok.com.ar"
+      EMAIL_SMTP_PASS: "${EMAIL_SMTP_PASS}"
+
+
+
+      # ======================================
+      # EMAIL - OTROS PROVEEDORES
+      # ======================================
+
+      # EMAIL_API_KEY: ""
+      # EMAIL_WEBHOOK_SECRET: ""
+      # EMAIL_MAILGUN_DOMAIN: ""
+      # EMAIL_REGION: "us"
+      # EMAIL_SES_ACCESS_KEY_ID: ""
+      # EMAIL_SES_SECRET_ACCESS_KEY: ""
+      # EMAIL_LOG_RETENTION_DAYS: "90"
+
+      # ======================================
+      # PAGOS STRIPE
+      # ======================================
+
+      # PAYMENTS_PROVIDER: "stripe"
+      # STRIPE_PUBLISHABLE_KEY: ""
+      # STRIPE_SECRET_KEY: ""
+      # STRIPE_SIGNING_KEY: ""
+
+      # ======================================
+      # MONITOREO SENTRY
+      # ======================================
+
+      # NEXT_PUBLIC_SENTRY_DSN: "http://spotlight:8969/stream"
+      # SENTRY_SPOTLIGHT: "1"
+
+      # ======================================
+      # SOPORTE
+      # ======================================
+
+      NEXT_PUBLIC_DISCORD_SUPPORT: ""
+
+      # ======================================
+      # REDES SOCIALES E INTELIGENCIA ARTIFICIAL
+      # ======================================
+
+      # Desde Postmill v1.0.0 se configuran
+      # directamente en la interfaz:
+      #
+      # Settings > Channels
+      # Settings > AI
+      #
+      # Facebook
+      # Instagram
+      # LinkedIn
+      # TikTok
+      # YouTube
+      # X / Twitter
+      # Pinterest
+      # Proveedores de IA
+
+    volumes:
+      - postmill_config:/config
+      - postmill_uploads:/uploads
+
+    networks:
+      - postmill_internal
+      - motor_privado
+      - network_public
+
+    deploy:
+      replicas: 1
+
+      placement:
+        constraints:
+          - node.role == manager
+
+      restart_policy:
+        condition: on-failure
+        delay: 10s
+
+      resources:
+        reservations:
+          memory: 512M
+        limits:
+          memory: 3G
+
+      labels:
+        - "traefik.enable=true"
+        - "traefik.docker.network=network_public"
+
+        - "traefik.http.routers.postmill.rule=Host(`postmill.saludok.com.ar`)"
+        - "traefik.http.routers.postmill.entrypoints=websecure"
+        - "traefik.http.routers.postmill.tls=true"
+        - "traefik.http.routers.postmill.tls.certresolver=letsencrypt"
+
+        - "traefik.http.services.postmill.loadbalancer.server.port=5000"
+
+  # ==========================================
+  # POSTGRESQL 17
+  # ==========================================
+
+  postmill-db:
+    image: postgres:17-alpine
+
+    environment:
+      POSTGRES_USER: "postmill"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_DB: "postmill"
+
+    volumes:
+      - postmill_db:/var/lib/postgresql/data
+
+    networks:
+      - postmill_internal
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "pg_isready -U postmill -d postmill"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+    deploy:
+      replicas: 1
+
+      placement:
+        constraints:
+          - node.role == manager
+
+      restart_policy:
+        condition: on-failure
+
+  # ==========================================
+  # REDIS
+  # ==========================================
+
+  postmill-redis:
+    image: redis:7-alpine
+
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+
+    volumes:
+      - postmill_redis:/data
+
+    networks:
+      - postmill_internal
+
+    deploy:
+      replicas: 1
+
+      placement:
+        constraints:
+          - node.role == manager
+
+      restart_policy:
+        condition: on-failure
+
+  # ==========================================
+  # SENTRY SPOTLIGHT - OPCIONAL
+  # ==========================================
+
+  # spotlight:
+  #   image: ghcr.io/getsentry/spotlight:latest
+  #
+  #   networks:
+  #     - postmill_internal
+  #
+  #   deploy:
+  #     replicas: 1
+  #
+  #     placement:
+  #       constraints:
+  #         - node.role == manager
+  #
+  #     restart_policy:
+  #       condition: on-failure
+
+# ==========================================
+# VOLUMENES PERSISTENTES
+# ==========================================
+
+  postmill-inngest:
+    image: inngest/inngest:v1.60.0@sha256:46dd0f8bbc66964113abeeb7d2cabc378653ba406715682fcac3cf6df3b08256
+    working_dir: /data
+    command:
+      - inngest
+      - start
+      - --host
+      - "0.0.0.0"
+      - --sqlite-dir
+      - /data
+      - --redis-uri
+      - redis://inngest-redis:6379
+      - --sdk-url
+      - http://postmill:5000/api/inngest
+      - --poll-interval
+      - "60"
+    environment:
+      INNGEST_EVENT_KEY: "${INNGEST_EVENT_KEY:?Falta INNGEST_EVENT_KEY}"
+      INNGEST_SIGNING_KEY: "${INNGEST_SIGNING_KEY:?Falta INNGEST_SIGNING_KEY}"
+    networks:
+      - motor_privado
+    volumes:
+      - motor_datos:/data
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: any
+        delay: 10s
+      labels:
+        - "traefik.enable=false"
+
+  inngest-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    networks:
+      - motor_privado
+    volumes:
+      - motor_cola:/data
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: any
+        delay: 10s
+      labels:
+        - "traefik.enable=false"
+
+volumes:
+  motor_datos:
+    driver: local
+  motor_cola:
+    driver: local
+
+  postmill_config:
+    driver: local
+
+  postmill_uploads:
+    driver: local
+
+  postmill_db:
+    driver: local
+
+  postmill_redis:
+    driver: local
+
+# ==========================================
+# REDES
+# ==========================================
+
+networks:
+  motor_privado:
+    driver: overlay
+    internal: true
+
+  postmill_internal:
+    driver: overlay
+
+  network_public:
+    external: true

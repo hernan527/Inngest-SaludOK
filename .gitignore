@@ -1,0 +1,8 @@
+*
+!.gitignore
+!README.md
+!01-preparar.yaml
+!02-activar.yaml
+!revisar-cola.txt
+*.env
+.env*

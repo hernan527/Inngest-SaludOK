@@ -1,0 +1,10 @@
+psql -X -U postmill -d postmill -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN READ ONLY;
+SELECT id, state, "publishDate" AT TIME ZONE 'UTC' AT TIME ZONE 'America/Argentina/Buenos_Aires' AS hora_ba,
+       "pausedAt" IS NOT NULL AS pausado, "publishAttemptedAt" IS NOT NULL AS intento,
+       "releaseId" IS NOT NULL AS tiene_id
+FROM "Post"
+WHERE "deletedAt" IS NULL AND state::text IN ('QUEUE','PUBLISHING')
+ORDER BY "publishDate";
+ROLLBACK;
+SQL
